@@ -1,0 +1,196 @@
+"""Mô phỏng quản lý ô tô kết nối mạng. Chạy: python car_network.py [menu]
+
+Quy ước đếm: số nút KHÁC nút truy vấn phải liên hệ (kể cả nút thư mục và
+nút đang giữ xe).
+"""
+import hashlib
+import sys
+
+NODES = [3, 9, 17, 25]
+M = 5  # không gian định danh Chord: 0..31
+DOMAIN = {3: "D-A", 9: "D-A", 17: "D-B", 25: "D-B"}
+
+
+def chord_key(car_id):
+    return int(hashlib.sha1(car_id.encode()).hexdigest(), 16) % (2 ** M)
+
+
+def successor(k):
+    return next((n for n in NODES if n >= k % 2 ** M), NODES[0])
+
+
+def between(x, a, b):
+    """x thuộc khoảng (a, b] trên vòng tròn."""
+    return a < x <= b if a < b else x > a or x <= b
+
+
+FINGERS = {n: [successor(n + 2 ** i) for i in range(M)] for n in NODES}
+
+
+def chord_route(src, key):
+    """Trả về các nút đi qua từ src đến nút quản lý key."""
+    owner, path, cur = successor(key), [src], src
+    while cur != owner:
+        succ = FINGERS[cur][0]
+        if between(key, cur, succ):
+            cur = succ
+        else:  # finger xa nhất nằm trước key
+            cur = next((f for f in reversed(FINGERS[cur])
+                        if f != key and between(f, cur, key)), succ)
+        path.append(cur)
+    return path
+
+
+class Network:
+    def __init__(self):
+        self.local = {n: {} for n in NODES}      # xe đang ở nút: id -> địa chỉ
+        self.pointers = {n: {} for n in NODES}   # con trỏ chuyển tiếp
+        self.home = {}                           # id -> nút gốc
+        self.home_table = {n: {} for n in NODES}
+        self.dht = {n: {} for n in NODES}
+        self.dirs = {"ROOT": {}, "D-A": {}, "D-B": {}}
+        self.location = {}
+        self.seq = 0
+
+    # ----- Yêu cầu 1: quản lý và di chuyển -----
+    def add(self, car, node):
+        if car in self.location:
+            raise ValueError(f"{car} đã tồn tại")
+        if node not in NODES:
+            raise ValueError("Nút không hợp lệ")
+        self.home[car] = node
+        return self._attach(car, node)
+
+    def move(self, car, new):
+        old = self.location[car]
+        if new not in NODES or new == old:
+            raise ValueError("Nút đích không hợp lệ")
+        del self.local[old][car]
+        self.pointers[new].pop(car, None)   # tránh vòng lặp con trỏ
+        self.pointers[old][car] = new
+        if DOMAIN[old] != DOMAIN[new]:
+            del self.dirs[DOMAIN[old]][car]
+        return self._attach(car, new)
+
+    def _attach(self, car, node):
+        self.seq += 1
+        address = f"10.0.{node}.{self.seq}"
+        self.local[node][car] = address
+        self.location[car] = node
+        self.home_table[self.home[car]][car] = node
+        self.dht[successor(chord_key(car))][car] = node
+        self.dirs[DOMAIN[node]][car] = node
+        self.dirs["ROOT"][car] = DOMAIN[node]
+        return address
+
+    # ----- Yêu cầu 2: tìm kiếm -> (địa chỉ, đường đi, số nút liên hệ) -----
+    def _result(self, car, src, visited):
+        remote = {v for v in visited if v != src}
+        found = next((v for v in visited if isinstance(v, int)
+                      and car in self.local[v]), None)
+        address = self.local[found][car] if found is not None else None
+        return address, visited, len(remote)
+
+    def broadcast(self, car, src):
+        return self._result(car, src, [src] + [n for n in NODES if n != src])
+
+    def multicast(self, car, src, group=(17, 25)):
+        return self._result(car, src, [src] + [n for n in group if n != src])
+
+    def forwarding(self, car, src, compress=False):
+        cur = self.home[car]                 # tham chiếu ban đầu của xe
+        path = [src] + ([cur] if cur != src else [])
+        while car not in self.local[cur]:
+            cur = self.pointers[cur][car]
+            path.append(cur)
+        if compress and cur != self.home[car]:
+            self.pointers[self.home[car]][car] = cur
+        return self._result(car, src, path)
+
+    def home_based(self, car, src):
+        home = self.home[car]
+        cur = self.home_table[home][car]
+        return self._result(car, src, [src, home, cur])
+
+    def chord(self, car, src):
+        path = chord_route(src, chord_key(car))
+        cur = self.dht[path[-1]][car]
+        return self._result(car, src, path + [cur])
+
+    def hierarchical(self, car, src):
+        path = [src]
+        if car not in self.local[src]:
+            d = DOMAIN[src]
+            path.append(d)
+            if car not in self.dirs[d]:      # đi lên gốc rồi đi xuống
+                d = self.dirs["ROOT"][car]
+                path += ["ROOT", d]
+            path.append(self.dirs[d][car])
+        return self._result(car, src, path)
+
+
+METHODS = ["broadcast", "multicast", "forwarding", "home_based",
+           "chord", "hierarchical"]
+
+
+def search(net, method, car, src):
+    address, path, count = getattr(net, method)(car, src)
+    route = " -> ".join(map(str, path))
+    if method in ("broadcast", "multicast"):
+        route = f"{src} gửi đồng thời đến {path[1:]}"
+    print(f"  {method:12} | {route:32} | {count} nút | "
+          f"{address or 'không tìm thấy'}")
+    return count
+
+
+def new_network():
+    net = Network()
+    for car, node in [("XE01", 3), ("XE02", 9), ("XE03", 17), ("XE04", 25)]:
+        net.add(car, node)
+    return net
+
+
+# ----- Yêu cầu 3: thực nghiệm -----
+def demo():
+    net = new_network()
+    for car in net.location:
+        k = chord_key(car)
+        print(f"{car}: nút {net.location[car]}, khóa {k} -> nút {successor(k)}")
+    for n in NODES:
+        print(f"Finger table {n}: {FINGERS[n]}")
+    for new in (9, 17, 25):
+        print(f"\nXE01 chuyển đến nút {new}: {net.move('XE01', new)}")
+        for m in METHODS:
+            search(net, m, "XE01", src=9)
+    print("\nTrung bình theo 4 nút truy vấn (XE01 ở nút 25):")
+    for m in METHODS:
+        counts = [getattr(net, m)("XE01", s)[2] for s in NODES]
+        print(f"  {m:12} {counts} TB = {sum(counts) / 4:.2f}")
+    print("\nForwarding sau khi rút ngắn chuỗi:")
+    net.forwarding("XE01", 9, compress=True)
+    search(net, "forwarding", "XE01", 9)
+
+
+def menu():
+    net = new_network()
+    while True:
+        cmd = input("\nlist | add ID NUT | move ID NUT | find ID NUT_HOI | quit\n> ").split()
+        try:
+            if cmd[0] == "quit":
+                break
+            if cmd[0] == "list":
+                for c, n in net.location.items():
+                    print(c, "nút", n, net.local[n][c])
+            elif cmd[0] in ("add", "move"):
+                print(getattr(net, cmd[0])(cmd[1], int(cmd[2])))
+            elif cmd[0] == "find" and int(cmd[2]) in NODES:
+                for m in METHODS:
+                    search(net, m, cmd[1], int(cmd[2]))
+            else:
+                print("Lệnh không hợp lệ")
+        except (IndexError, KeyError, ValueError) as e:
+            print("Lỗi:", e)
+
+
+if __name__ == "__main__":
+    menu() if "menu" in sys.argv else demo()
